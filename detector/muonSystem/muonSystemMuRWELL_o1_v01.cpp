@@ -30,7 +30,10 @@ If used with sensitive layers, the readout must contain a "slice" field
 #include "XML/Utilities.h"
 #include "XML/XMLElements.h"
 #include <cmath>
+#include <map>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 using namespace std;
 using namespace dd4hep;
@@ -184,6 +187,77 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
   detectorVolume.setVisAttributes(lcdd.visAttributes("no_vis"));
 
   // ----------------------------------------------------------------------------------------------------
+  //                         --- Chamber volumes ---
+
+  // Chambers only differ in their y-z size. Each size is built once, with its slices inside, and placed as often as
+  // needed. The chamber ID is set on the placement of the chamber and the slice ID on the placement of the slice.
+  struct ChamberVolume {
+    dd4hep::Volume volume;
+    std::vector<dd4hep::PlacedVolume> sensitiveSlices;
+  };
+  std::map<std::pair<double, double>, ChamberVolume> chamberVolumes; // key: half length in y and z
+
+  auto getChamberVolume = [&](double halfY, double halfZ) -> const ChamberVolume& {
+    auto [it, isNew] = chamberVolumes.try_emplace({halfY, halfZ});
+    ChamberVolume& chamber = it->second;
+    if (!isNew)
+      return chamber;
+
+    std::string chamberVolumeName = name + "-MuRWELL_Chamber_" + std::to_string(chamberVolumes.size() - 1);
+    dd4hep::Box envelope(dimensions.x(), halfY, halfZ);
+    chamber.volume = dd4hep::Volume(chamberVolumeName, envelope, lcdd.material(dimensions.materialStr()));
+    chamber.volume.setVisAttributes(lcdd, xmlDet.visStr());
+
+    auto Slices = xmlElement.children(_Unicode(slice));
+    auto numSlices = xmlElement.numChildren(_Unicode(slice), true);
+    dd4hep::xml::Handle_t slice(Slices.reset());
+    int sensitiveSliceIndex = 0;
+    double sliceXOffset = -dimensions.x();
+    for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
+      dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
+      // The y-z dimensions of the slices are the same as the chamber (which is the normal case in most of the
+      // detectors). If you need to change any slice y-z dimension, replace halfY with sliceDet.y()
+      dd4hep::Box sliceShape(sliceDet.x(), halfY, halfZ);
+      std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
+      dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
+
+      // All the slices are centered in the chamber, except in x where they are stacked on top of each other. To let the
+      // user add an offset in any direction, use e.g. sliceDet.y_offset() instead of 0.
+      dd4hep::Position transSlice(sliceXOffset + sliceDet.x(), 0.0, 0.0);
+      dd4hep::PlacedVolume slicePlacedVolume =
+          chamber.volume.placeVolume(sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
+
+      if (slice.hasAttr("vis")) {
+        sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
+      }
+      if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
+        sliceVolume.setSensitiveDetector(sensDet);
+        slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
+        chamber.sensitiveSlices.push_back(slicePlacedVolume);
+        sensitiveSliceIndex++;
+      }
+      // Increment the current x-offset by the width of the current slice
+      sliceXOffset += (2 * sliceDet.x());
+      slice.m_node = Slices.next();
+    }
+    return chamber;
+  };
+
+  // Place a chamber in a rectangle and create the detector elements of the chamber and its sensitive slices
+  auto placeChamber = [&](dd4hep::Volume& rectangleVol, dd4hep::DetElement& rectangleDE, const std::string& chamberName,
+                          int chamberID, double halfY, double halfZ, const dd4hep::Transform3D& transform) {
+    const ChamberVolume& chamber = getChamberVolume(halfY, halfZ);
+    dd4hep::PlacedVolume chamberPhys = rectangleVol.placeVolume(chamber.volume, transform);
+    chamberPhys.addPhysVolID("chamber", chamberID);
+    dd4hep::DetElement chamberDE(rectangleDE, chamberName, chamberID);
+    chamberDE.setPlacement(chamberPhys);
+    for (std::size_t i = 0; i < chamber.sensitiveSlices.size(); ++i) {
+      dd4hep::DetElement sliceDE(chamberDE, "slice_" + std::to_string(i), i);
+      sliceDE.setPlacement(chamber.sensitiveSlices[i]);
+    }
+  };
+
+  // ----------------------------------------------------------------------------------------------------
   // ------------------------------// B A R R E L // ----------------------------------------------------
 
   dd4hep::PolyhedraRegular BarrelEnvWithoutLastLayer(numSides, radius, barrelRMax, barrelLength);
@@ -254,11 +328,10 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
     for (int side = 0; side < numSides; ++side) {
 
       int sideID = (numBarrelLayer + 1) * 100 + (side + 1); // to differentiated with the same side in different layers.
-      dd4hep::Box sideEnvelope(sideEnvX, sideEnvY, sideEnvZ);
-      dd4hep::Box sideEnvelope2(sideEnvX, sideEnvY2, sideEnvZ);
+      // Even and odd sides have different lengths
+      dd4hep::Box sideEnvelope(sideEnvX, (side % 2 == 0) ? sideEnvY : sideEnvY2, sideEnvZ);
       std::string sideName = dd4hep::xml::_toString(sideID, "side%d");
       dd4hep::Volume sideVol(sideName, sideEnvelope, mat);
-      dd4hep::Volume sideVol2(sideName, sideEnvelope2, mat);
 
       double angle_degrees = shapeAngle * side; // Calculate the angle for each side
       double angle_radians = angle_degrees * M_PI / 180.0;
@@ -291,13 +364,12 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
         sidePhys = BarrelDetectorLayerVolume.placeVolume(sideVol, dd4hep::Transform3D(sideRotation, sideTrans));
       } else {
         sideTrans = dd4hep::Position(sideXPos2, sideYPos2, sideZPos);
-        sidePhys = BarrelDetectorLayerVolume.placeVolume(sideVol2, dd4hep::Transform3D(sideRotation, sideTrans));
+        sidePhys = BarrelDetectorLayerVolume.placeVolume(sideVol, dd4hep::Transform3D(sideRotation, sideTrans));
       }
 
       sideDE = dd4hep::DetElement(BarrelDetectorLayerDE, sideName + "DE", sideID);
       sideDE.setPlacement(sidePhys);
       sideVol.setVisAttributes(lcdd, xmlDet.visStr());
-      sideVol2.setVisAttributes(lcdd, xmlDet.visStr());
 
       // -------------------------------------------------------------------------------------------------------
       //  Dividing every side to small rectangles  //
@@ -330,13 +402,8 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
                                // our case the uRWELL the best rectangle thickness is 26.667 mm which is 120/4.5.
         }
 
-        dd4hep::Box rectangleEnvelope(rectangleEnvX, rectangleEnvY, rectangleEnvZ);
         std::string rectangleEnvelopeName = dd4hep::xml::_toString(rectangle, "rectangleEnvelope%d");
-        dd4hep::Volume rectangleEnvVol(rectangleEnvelopeName, rectangleEnvelope, mat);
-
-        dd4hep::Box rectangleRemainderEnvelope(rectangleEnvX, rectangleEnvY, rectangleRemainderEnvZ);
         std::string rectangleRemainderEnvelopeName = dd4hep::xml::_toString(rectangle, "rectangleRemainderEnvelope%d");
-        dd4hep::Volume rectangleRemainderEnvVol(rectangleRemainderEnvelopeName, rectangleRemainderEnvelope, mat);
 
         double rectangleEnvXPos = 0.0;
         double rectangleEnvYPos = 0.0;
@@ -359,6 +426,9 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
         // _________________________________________________________________________________________________
         if (rectangle == numRectangles) {
 
+          dd4hep::Box rectangleRemainderEnvelope(rectangleEnvX, rectangleEnvY, rectangleRemainderEnvZ);
+          dd4hep::Volume rectangleRemainderEnvVol(rectangleRemainderEnvelopeName, rectangleRemainderEnvelope, mat);
+
           dd4hep::Position rectangeEnvelopeTrans;
           if (rectangleRemainderEnvZ <= rectangleEnvZ / 10.0) {
             rectangeEnvelopeTrans =
@@ -366,17 +436,10 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
           } else {
             rectangeEnvelopeTrans = dd4hep::Position(rectangleEnvXPos, rectangleEnvYPos, rectangleRemainderEnvZPos);
           }
-          dd4hep::PlacedVolume rectangleEnvelopePhys;
-          if (side % 2 == 0) {
-            rectangleEnvelopePhys = sideVol.placeVolume(rectangleRemainderEnvVol,
-                                                        dd4hep::Transform3D(remainderRotationY, rectangeEnvelopeTrans));
-          } else {
-            rectangleEnvelopePhys = sideVol2.placeVolume(
-                rectangleRemainderEnvVol, dd4hep::Transform3D(remainderRotationY, rectangeEnvelopeTrans));
-          }
+          dd4hep::PlacedVolume rectangleEnvelopePhys = sideVol.placeVolume(
+              rectangleRemainderEnvVol, dd4hep::Transform3D(remainderRotationY, rectangeEnvelopeTrans));
           dd4hep::DetElement rectangleEnvelopeDE(sideDE, rectangleRemainderEnvelopeName + "DE", rectangle);
           rectangleEnvelopeDE.setPlacement(rectangleEnvelopePhys);
-          rectangleEnvVol.setVisAttributes(lcdd, xmlDet.visStr());
 
           // ------------------------ start to build the chamber envelopes -------------------
 
@@ -394,9 +457,6 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
             barrelNameStream << "-MuRWELL_Barrel_" << barrelIdCounter++;
             std::string BarrelChamberName = name + barrelNameStream.str();
 
-            dd4hep::Box envelope(dimensions.x(), dimensions.y(), remainderZ * dimensions.z());
-            dd4hep::Volume envVolume(BarrelChamberName, envelope, lcdd.material(dimensions.materialStr()));
-
             double rectangleRemainderY;
             double rectangleRemainderREnvYPos;
             if (numChambersInRectangle == 0) {
@@ -413,12 +473,6 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
                                            dimensions.y_offset() - rectangleEnvY +
                                            rectangleRemainderY * dimensions.y() + 1.5 * clearance;
             }
-
-            dd4hep::Box rectangleRemainderYEnvelope(dimensions.x(), rectangleRemainderY * dimensions.y(),
-                                                    remainderZ * dimensions.z());
-            dd4hep::Volume rectangleRemainderYEnvVolume(BarrelChamberName + "rectangleRemainderY",
-                                                        rectangleRemainderYEnvelope,
-                                                        lcdd.material(dimensions.materialStr()));
 
             double envYPos = (chamberIndex * 2 * dimensions.y()) - (overlapY * chamberIndex) + dimensions.y_offset() -
                              rectangleEnvY + dimensions.y() +
@@ -442,117 +496,33 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
             dd4hep::RotationZ chamberRotation(zRotation);
             dd4hep::RotationZ rectangleRemainderRotationZ(rectangleRemainderZRotation);
 
-            auto Slices = xmlElement.children(_Unicode(slice));
-            auto numSlices = xmlElement.numChildren(_Unicode(slice), true);
-            dd4hep::xml::Handle_t slice(Slices.reset());
-            int sensitiveSliceIndex = 0;
-
             // --- two cases : one for remainder chambers ----------------------------------------------
 
             if (chamberIndex == numChambersInRectangle) {
 
               dd4hep::Position rectangleRemainderTrans(dimensions.x_offset(), rectangleRemainderREnvYPos, 0.0);
-              dd4hep::PlacedVolume rectangleRemainderEnvPhys = rectangleRemainderEnvVol.placeVolume(
-                  rectangleRemainderYEnvVolume,
-                  dd4hep::Transform3D(rectangleRemainderRotationZ, rectangleRemainderTrans));
-              rectangleRemainderEnvPhys.addPhysVolID("chamber", barrelIdCounter);
-              dd4hep::DetElement rectangleRemainderEnvDE(rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter);
-              rectangleRemainderEnvDE.setPlacement(rectangleRemainderEnvPhys);
-              rectangleRemainderYEnvVolume.setVisAttributes(lcdd, xmlDet.visStr());
-              // std::cout << "Adding detector element: " << detElement.name() << " to path: " << detElement.path() <<
-              // std::endl;
-
-              double sliceXOffset = -dimensions.x();
-              for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
-                dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
-                dd4hep::Box sliceShape(
-                    sliceDet.x(), rectangleRemainderY * dimensions.y(),
-                    remainderZ *
-                        dimensions.z()); // I made the y-z dimensions of the slices are the same like the chamber (which
-                                         // is normal case in most of the detectors),  if you need change any slice y-z
-                                         // dimension replace dimensions.y() with sliceDet.y()
-                std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
-                dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
-
-                dd4hep::Position transSlice(
-                    sliceXOffset + sliceDet.x(), 0.0,
-                    0.0); // all the slices are centered in the chamber except in x-axis they are accumalted over each
-                          // other respectivley.. If you want to add an offset to any direction by the user you can add
-                          // sliceDet.y_offset() instead of 0.
-                dd4hep::PlacedVolume slicePlacedVolume = rectangleRemainderYEnvVolume.placeVolume(
-                    sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
-
-                if (slice.hasAttr("vis")) {
-                  sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
-                }
-                if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
-                  sliceVolume.setSensitiveDetector(sensDet);
-                  slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
-                  dd4hep::DetElement sliceDE(rectangleRemainderEnvDE, "slice_" + std::to_string(sensitiveSliceIndex),
-                                             sensitiveSliceIndex);
-                  sliceDE.setPlacement(slicePlacedVolume);
-                  //  dd4hep::printout(dd4hep::INFO,"Sensitive Slice has been created at", name, BarrelChamberName);
-                  sensitiveSliceIndex++;
-                }
-                // Increment the current x-offset by the width of the current slice
-                sliceXOffset += (2 * sliceDet.x());
-                slice.m_node = Slices.next();
-              }
+              placeChamber(rectangleRemainderEnvVol, rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter,
+                           rectangleRemainderY * dimensions.y(), remainderZ * dimensions.z(),
+                           dd4hep::Transform3D(rectangleRemainderRotationZ, rectangleRemainderTrans));
 
               // ---------------- Second case: for the full chambers
             } else {
 
               dd4hep::Position trans(dimensions.x_offset(), envYPos, 0.0);
-              dd4hep::PlacedVolume envPhys =
-                  rectangleRemainderEnvVol.placeVolume(envVolume, dd4hep::Transform3D(chamberRotation, trans));
-              envPhys.addPhysVolID("chamber", barrelIdCounter);
-              dd4hep::DetElement envDE(rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter);
-              envDE.setPlacement(envPhys);
-              envVolume.setVisAttributes(lcdd, xmlDet.visStr());
-
-              // std::cout << "Adding detector element: " << detElement.name() << " to path: " << detElement.path() <<
-              // std::endl;
-              double sliceXOffset = -dimensions.x();
-              for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
-                dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
-                dd4hep::Box sliceShape(sliceDet.x(), dimensions.y(), remainderZ * dimensions.z());
-                std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
-                dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
-                dd4hep::Position transSlice(sliceXOffset + sliceDet.x(), 0.0, 0.0);
-                dd4hep::PlacedVolume slicePlacedVolume =
-                    envVolume.placeVolume(sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
-
-                if (slice.hasAttr("vis")) {
-                  sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
-                }
-                if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
-                  sliceVolume.setSensitiveDetector(sensDet);
-                  slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
-                  dd4hep::DetElement sliceDE(envDE, "slice_" + std::to_string(sensitiveSliceIndex),
-                                             sensitiveSliceIndex);
-                  sliceDE.setPlacement(slicePlacedVolume);
-                  // dd4hep::printout(dd4hep::INFO,"Sensitive slice has been created at", name, BarrelChamberName);
-                  sensitiveSliceIndex++;
-                }
-                // Increment the current x-offset by the width of the current slice
-                sliceXOffset += (2 * sliceDet.x());
-                slice.m_node = Slices.next();
-              }
+              placeChamber(rectangleRemainderEnvVol, rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter,
+                           dimensions.y(), remainderZ * dimensions.z(), dd4hep::Transform3D(chamberRotation, trans));
             }
           }
 
         } else {
           // ......_____________________________________________________________________________________________
 
+          dd4hep::Box rectangleEnvelope(rectangleEnvX, rectangleEnvY, rectangleEnvZ);
+          dd4hep::Volume rectangleEnvVol(rectangleEnvelopeName, rectangleEnvelope, mat);
+
           dd4hep::Position rectangeEnvelopeTrans(rectangleEnvXPos, rectangleEnvYPos, rectangleEnvZPos);
-          dd4hep::PlacedVolume rectangleEnvelopePhys;
-          if (side % 2 == 0) {
-            rectangleEnvelopePhys =
-                sideVol.placeVolume(rectangleEnvVol, dd4hep::Transform3D(rotationY, rectangeEnvelopeTrans));
-          } else {
-            rectangleEnvelopePhys =
-                sideVol2.placeVolume(rectangleEnvVol, dd4hep::Transform3D(rotationY, rectangeEnvelopeTrans));
-          }
+          dd4hep::PlacedVolume rectangleEnvelopePhys =
+              sideVol.placeVolume(rectangleEnvVol, dd4hep::Transform3D(rotationY, rectangeEnvelopeTrans));
           dd4hep::DetElement rectangleEnvelopeDE(sideDE, rectangleEnvelopeName + "DE", rectangle);
           rectangleEnvelopeDE.setPlacement(rectangleEnvelopePhys);
           rectangleEnvVol.setVisAttributes(lcdd, xmlDet.visStr());
@@ -574,9 +544,6 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
             barrelNameStream << "-MuRWELL_Barrel_" << barrelIdCounter++;
             std::string BarrelChamberName = name + barrelNameStream.str();
 
-            dd4hep::Box envelope(dimensions.x(), dimensions.y(), dimensions.z());
-            dd4hep::Volume envVolume(BarrelChamberName, envelope, lcdd.material(dimensions.materialStr()));
-
             double rectangleRemainderY;
             double rectangleRemainderREnvYPos;
             if (numChambersInRectangle == 0) {
@@ -593,12 +560,6 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
                                            dimensions.y_offset() - rectangleEnvY +
                                            rectangleRemainderY * dimensions.y() + 1.5 * clearance;
             }
-
-            dd4hep::Box rectangleRemainderYEnvelope(dimensions.x(), rectangleRemainderY * dimensions.y(),
-                                                    dimensions.z());
-            dd4hep::Volume rectangleRemainderYEnvVolume(BarrelChamberName + "rectangleRemainderY",
-                                                        rectangleRemainderYEnvelope,
-                                                        lcdd.material(dimensions.materialStr()));
 
             double envYPos = (chamberIndex * 2 * dimensions.y()) - (overlapY * chamberIndex) + dimensions.y_offset() -
                              rectangleEnvY + dimensions.y() +
@@ -622,92 +583,21 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
             dd4hep::RotationZ chamberRotation(zRotation);
             dd4hep::RotationZ rectangleRemainderRotationZ(rectangleRemainderZRotation);
 
-            auto Slices = xmlElement.children(_Unicode(slice));
-            auto numSlices = xmlElement.numChildren(_Unicode(slice), true);
-            dd4hep::xml::Handle_t slice(Slices.reset());
-            int sensitiveSliceIndex = 0;
-
             // --- two cases : one for remainder chambers ----------------------------------------------
 
             if (chamberIndex == numChambersInRectangle) {
 
               dd4hep::Position rectangleRemainderTrans(dimensions.x_offset(), rectangleRemainderREnvYPos, 0.0);
-              dd4hep::PlacedVolume rectangleRemainderEnvPhys = rectangleEnvVol.placeVolume(
-                  rectangleRemainderYEnvVolume,
-                  dd4hep::Transform3D(rectangleRemainderRotationZ, rectangleRemainderTrans));
-              rectangleRemainderEnvPhys.addPhysVolID("chamber", barrelIdCounter);
-              dd4hep::DetElement rectangleRemainderEnvDE(rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter);
-              rectangleRemainderEnvDE.setPlacement(rectangleRemainderEnvPhys);
-              rectangleRemainderYEnvVolume.setVisAttributes(lcdd, xmlDet.visStr());
-
-              // std::cout << "Adding detector element: " << detElement.name() << " to path: " << detElement.path() <<
-              // std::endl;
-              double sliceXOffset = -dimensions.x();
-              for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
-                dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
-                dd4hep::Box sliceShape(sliceDet.x(), rectangleRemainderY * dimensions.y(), dimensions.z());
-                std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
-                dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
-                dd4hep::Position transSlice(sliceXOffset + sliceDet.x(), 0.0, 0.0);
-                dd4hep::PlacedVolume slicePlacedVolume = rectangleRemainderYEnvVolume.placeVolume(
-                    sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
-
-                if (slice.hasAttr("vis")) {
-                  sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
-                }
-                if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
-                  sliceVolume.setSensitiveDetector(sensDet);
-                  slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
-                  dd4hep::DetElement sliceDE(rectangleRemainderEnvDE, "slice_" + std::to_string(sensitiveSliceIndex),
-                                             sensitiveSliceIndex);
-                  sliceDE.setPlacement(slicePlacedVolume);
-                  // dd4hep::printout(dd4hep::INFO,"Sensitive slice has been created at", name, BarrelChamberName);
-                  sensitiveSliceIndex++;
-                }
-                // Increment the current x-offset by the width of the current slice
-                sliceXOffset += (2 * sliceDet.x());
-                slice.m_node = Slices.next();
-              }
+              placeChamber(rectangleEnvVol, rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter,
+                           rectangleRemainderY * dimensions.y(), dimensions.z(),
+                           dd4hep::Transform3D(rectangleRemainderRotationZ, rectangleRemainderTrans));
 
               // ---------------- Second case: for the full chambers
             } else {
 
               dd4hep::Position trans(dimensions.x_offset(), envYPos, 0.0);
-              dd4hep::PlacedVolume envPhys =
-                  rectangleEnvVol.placeVolume(envVolume, dd4hep::Transform3D(chamberRotation, trans));
-              envPhys.addPhysVolID("chamber", barrelIdCounter);
-              dd4hep::DetElement envDE(rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter);
-              envDE.setPlacement(envPhys);
-              envVolume.setVisAttributes(lcdd, xmlDet.visStr());
-
-              // std::cout << "Adding detector element: " << detElement.name() << " to path: " << detElement.path() <<
-              // std::endl;
-              double sliceXOffset = -dimensions.x();
-              for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
-                dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
-                dd4hep::Box sliceShape(sliceDet.x(), dimensions.y(), dimensions.z());
-                std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
-                dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
-                dd4hep::Position transSlice(sliceXOffset + sliceDet.x(), 0.0, 0.0);
-                dd4hep::PlacedVolume slicePlacedVolume =
-                    envVolume.placeVolume(sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
-
-                if (slice.hasAttr("vis")) {
-                  sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
-                }
-                if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
-                  sliceVolume.setSensitiveDetector(sensDet);
-                  slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
-                  dd4hep::DetElement sliceDE(envDE, "slice_" + std::to_string(sensitiveSliceIndex),
-                                             sensitiveSliceIndex);
-                  sliceDE.setPlacement(slicePlacedVolume);
-                  // dd4hep::printout(dd4hep::INFO,"Sensitive slice has been created at", name, BarrelChamberName);
-                  sensitiveSliceIndex++;
-                }
-                // Increment the current x-offset by the width of the current slice
-                sliceXOffset += (2 * sliceDet.x());
-                slice.m_node = Slices.next();
-              }
+              placeChamber(rectangleEnvVol, rectangleEnvelopeDE, BarrelChamberName, barrelIdCounter, dimensions.y(),
+                           dimensions.z(), dd4hep::Transform3D(chamberRotation, trans));
             }
           }
         }
@@ -1024,14 +914,9 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
             endcapNameStream << "-MuRWELL_Endcap_" << endcapIdCounter++;
             std::string EndcapChamberName = name + endcapNameStream.str();
 
-            dd4hep::Box envelope;
-            if (rectangle == numRectangles) {
-              envelope = dd4hep::Box(dimensions.x(), dimensions.y(), endcapRemainderZ * dimensions.z());
-            } else {
-              envelope = dd4hep::Box(dimensions.x(), dimensions.y(), dimensions.z());
-            }
-
-            dd4hep::Volume envVolume(EndcapChamberName, envelope, lcdd.material(dimensions.materialStr()));
+            // the chambers of the last rectangle are shorter in z
+            double chamberHalfZ =
+                (rectangle == numRectangles) ? endcapRemainderZ * dimensions.z() : double(dimensions.z());
 
             double rectangleRemainderY;
             if (numChambersInRectangle == 0) {
@@ -1042,19 +927,6 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
               rectangleRemainderY =
                   std::fmod(2 * (rectangleEnvY - clearance), (2 * dimensions.y() - overlapY)) / (2 * dimensions.y());
             }
-
-            dd4hep::Box rectangleRemainderYEnvelope;
-            if (rectangle == numRectangles) {
-              rectangleRemainderYEnvelope =
-                  dd4hep::Box(dimensions.x(), rectangleRemainderY * dimensions.y(), endcapRemainderZ * dimensions.z());
-            } else {
-              rectangleRemainderYEnvelope =
-                  dd4hep::Box(dimensions.x(), rectangleRemainderY * dimensions.y(), dimensions.z());
-            }
-
-            dd4hep::Volume rectangleRemainderYEnvVolume(EndcapChamberName + "rectangleRemainderY",
-                                                        rectangleRemainderYEnvelope,
-                                                        lcdd.material(dimensions.materialStr()));
 
             double envYPos = (chamberIndex * 2 * dimensions.y()) - (overlapY * chamberIndex) + dimensions.y_offset() -
                              rectangleEnvY + dimensions.y() +
@@ -1079,103 +951,21 @@ static dd4hep::Ref_t createmuonSystemMuRWELL_o1_v01(dd4hep::Detector& lcdd, dd4h
             dd4hep::RotationZ chamberRotation(zRotation);
             dd4hep::RotationZ rectangleRemainderRotationZ(rectangleRemainderZRotation);
 
-            auto Slices = xmlElement.children(_Unicode(slice));
-            auto numSlices = xmlElement.numChildren(_Unicode(slice), true);
-            dd4hep::xml::Handle_t slice(Slices.reset());
-            int sensitiveSliceIndex = 0;
-
-            // --- two cases : one for full chambers ----------------------------------------------
+            // --- two cases : one for remainder chambers ----------------------------------------------
 
             if (chamberIndex == numChambersInRectangle) {
 
               dd4hep::Position rectangleRemainderTrans(dimensions.x_offset(), rectangleRemainderREnvYPos, 0.0);
-              dd4hep::PlacedVolume rectangleRemainderEnvPhys = rectangleEnvVol.placeVolume(
-                  rectangleRemainderYEnvVolume,
-                  dd4hep::Transform3D(rectangleRemainderRotationZ, rectangleRemainderTrans));
-              rectangleRemainderEnvPhys.addPhysVolID("chamber", endcapIdCounter);
-              dd4hep::DetElement rectangleRemainderEnvDE(rectangleEnvelopeDE, EndcapChamberName, endcapIdCounter);
-              rectangleRemainderEnvDE.setPlacement(rectangleRemainderEnvPhys);
-              rectangleRemainderYEnvVolume.setVisAttributes(lcdd, xmlDet.visStr());
+              placeChamber(rectangleEnvVol, rectangleEnvelopeDE, EndcapChamberName, endcapIdCounter,
+                           rectangleRemainderY * dimensions.y(), chamberHalfZ,
+                           dd4hep::Transform3D(rectangleRemainderRotationZ, rectangleRemainderTrans));
 
-              // std::cout << "Adding detector element: " << detElement.name() << " to path: " << detElement.path() <<
-              // std::endl;
-              double sliceXOffset = -dimensions.x();
-              for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
-                dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
-                dd4hep::Box sliceShape;
-                if (rectangle == numRectangles) {
-                  sliceShape = dd4hep::Box(sliceDet.x(), rectangleRemainderY * dimensions.y(),
-                                           endcapRemainderZ * dimensions.z());
-                } else {
-                  sliceShape = dd4hep::Box(sliceDet.x(), rectangleRemainderY * dimensions.y(), dimensions.z());
-                }
-                std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
-                dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
-                dd4hep::Position transSlice(sliceXOffset + sliceDet.x(), 0.0, 0.0);
-                dd4hep::PlacedVolume slicePlacedVolume = rectangleRemainderYEnvVolume.placeVolume(
-                    sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
-
-                if (slice.hasAttr("vis")) {
-                  sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
-                }
-                if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
-                  sliceVolume.setSensitiveDetector(sensDet);
-                  slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
-                  dd4hep::DetElement sliceDE(rectangleRemainderEnvDE, "slice_" + std::to_string(sensitiveSliceIndex),
-                                             sensitiveSliceIndex);
-                  sliceDE.setPlacement(slicePlacedVolume);
-                  //  dd4hep::printout(dd4hep::INFO,"Sensitive slice has been created at", name,EndcapChamberName);
-                  sensitiveSliceIndex++;
-                }
-                // Increment the current x-offset by the width of the current slice
-                sliceXOffset += (2 * sliceDet.x());
-                slice.m_node = Slices.next();
-              }
-
-              // ----------------
+              // ---------------- Second case: for the full chambers
             } else {
 
               dd4hep::Position trans(dimensions.x_offset(), envYPos, 0.0);
-              dd4hep::PlacedVolume envPhys =
-                  rectangleEnvVol.placeVolume(envVolume, dd4hep::Transform3D(chamberRotation, trans));
-              envPhys.addPhysVolID("chamber", endcapIdCounter);
-              dd4hep::DetElement envDE(rectangleEnvelopeDE, EndcapChamberName, endcapIdCounter);
-              envDE.setPlacement(envPhys);
-              envVolume.setVisAttributes(lcdd, xmlDet.visStr());
-
-              // std::cout << "Adding detector element: " << detElement.name() << " to path: " << detElement.path() <<
-              // std::endl;
-              double sliceXOffset = -dimensions.x();
-              for (unsigned sliceIdx = 0; sliceIdx < numSlices; ++sliceIdx) {
-                dd4hep::xml::DetElement sliceDet = static_cast<dd4hep::xml::DetElement>(slice);
-                dd4hep::Box sliceShape;
-                if (rectangle == numRectangles) {
-                  sliceShape = dd4hep::Box(sliceDet.x(), dimensions.y(), endcapRemainderZ * dimensions.z());
-                } else {
-                  sliceShape = dd4hep::Box(sliceDet.x(), dimensions.y(), dimensions.z());
-                }
-                std::string sliceName = dd4hep::xml::_toString(sliceIdx, "slice%d");
-                dd4hep::Volume sliceVolume(sliceName, sliceShape, lcdd.material(slice.attr<std::string>("material")));
-                dd4hep::Position transSlice(sliceXOffset + sliceDet.x(), 0.0, 0.0);
-                dd4hep::PlacedVolume slicePlacedVolume =
-                    envVolume.placeVolume(sliceVolume, dd4hep::Transform3D(dd4hep::RotationZ(0.), transSlice));
-
-                if (slice.hasAttr("vis")) {
-                  sliceVolume.setVisAttributes(lcdd, sliceDet.visStr());
-                }
-                if (slice.hasAttr("sensitive") && sliceDet.isSensitive()) {
-                  sliceVolume.setSensitiveDetector(sensDet);
-                  slicePlacedVolume.addPhysVolID("slice", sensitiveSliceIndex);
-                  dd4hep::DetElement sliceDE(envDE, "slice_" + std::to_string(sensitiveSliceIndex),
-                                             sensitiveSliceIndex);
-                  sliceDE.setPlacement(slicePlacedVolume);
-                  // dd4hep::printout(dd4hep::INFO,"Sensitive slice has been created at", name, EndcapChamberName);
-                  sensitiveSliceIndex++;
-                }
-                // Increment the current x-offset by the width of the current slice
-                sliceXOffset += (2 * sliceDet.x());
-                slice.m_node = Slices.next();
-              }
+              placeChamber(rectangleEnvVol, rectangleEnvelopeDE, EndcapChamberName, endcapIdCounter, dimensions.y(),
+                           chamberHalfZ, dd4hep::Transform3D(chamberRotation, trans));
             }
           }
         }
