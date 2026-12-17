@@ -328,6 +328,149 @@ static Ref_t create_ARC_endcaps(Detector& desc, xml::Handle_t handle, SensitiveD
     // if ( 1 != ncell.row )
     //   continue;
 
+    /// The 6 copies of a cell around phi are identical: build the cell once, and place it in each sector
+
+    /// function to create volume names in a systematic way
+    /// final name = detName + part + cell parameters
+    auto create_volume_name_ff = [ncell, detName](std::string partName) {
+      return detName + "_" + partName + std::to_string(ncell.RID);
+    };
+
+    /// cell volume, hex prism
+    /// the elements must be placed inside
+    Volume cellV(create_volume_name_ff("cell"), cellS, gasvolMat);
+    cellV.setVisAttributes(gasvolVis);
+
+    // // initialize parameters for creating the mirror
+    double center_of_sphere_x(-999.);
+    double center_of_sphere_z(-999.);
+    double radius_of_sphere(-999.);
+
+    double center_of_sensor_x(-999.);
+    double angle_of_sensor(-999.);
+    // double zoffset_of_sensor(0);
+
+    // retrieve cell parameters
+    // if parameter not present, exception is thrown and not catched
+    {
+      // convert Roger nomenclature (one cell number) to Martin nomenclature (row and col numbers)
+      std::string name_col_s = std::to_string(ncell.col);
+      std::string name_row_s = std::to_string(ncell.row);
+      std::string MartinCellName = "EndCapRadiator_c" + name_col_s + "_r" + name_row_s;
+
+      radius_of_sphere = desc.constantAsDouble(MartinCellName + "_Curvature");
+
+      center_of_sphere_x = desc.constantAsDouble(MartinCellName + "_XPosition");
+
+      double zposition = desc.constantAsDouble(MartinCellName + "_ZPosition");
+
+      center_of_sphere_z = mirror_z_origin_Martin + zposition;
+
+      center_of_sensor_x = desc.constantAsDouble(MartinCellName + "_DetPosition");
+
+      angle_of_sensor = desc.constantAsDouble(MartinCellName + "_DetTilt");
+
+      if (radius_of_sphere <= mirrorThickness)
+        throw std::runtime_error(
+            Form("Ilegal parameters cell %d: %g <= %g", ncell.RID, radius_of_sphere, mirrorThickness));
+    }
+
+    // formula used by Martin in his stand-alone program
+    double sensor_z_pos = sensor_z_origin_Martin;
+    {
+      const double AbsAngle = TMath::Abs(angle_of_sensor);
+      const double DetectorSizeXOver2 = sensor_sidex * 0.5;
+      if (AbsAngle > TMath::ASin(sensor_z_offset_Martin / DetectorSizeXOver2)) {
+        sensor_z_pos += TMath::Sin(AbsAngle) * DetectorSizeXOver2;
+        sensor_z_pos -= sensor_z_offset_Martin;
+      }
+      aerogel_z_offset = TMath::Sin(AbsAngle) * sensor_sidex + aerogel_thickness + sensor_thickness;
+    }
+
+    // create the semi-sphere that will result in the mirror
+    Sphere mirrorShapeFull(radius_of_sphere - mirrorThickness, radius_of_sphere, 0., 3.14 / 3.5);
+    /// alpha: angle of position vector of first sector n-cell with respect to x-axis
+    double alpha = atan(ncell.y / ncell.x) * rad;
+    if (0 > alpha)
+      alpha += 180 * deg;
+    double dx = center_of_sphere_x * cos(alpha);
+    double dy = center_of_sphere_x * sin(alpha);
+
+    /// 3D transformation of mirrorVolFull in order to place it inside the gas volume
+    Transform3D mirrorTr(RotationZYX(0, 0, 0), Translation3D(dx, dy, center_of_sphere_z));
+
+    /// Define the actual mirror as intersection of the hex cell volume and the hollow sphere just defined
+    Solid mirrorSol = IntersectionSolid(cellS, mirrorShapeFull, mirrorTr);
+    Volume mirrorVol(create_volume_name_ff("mirror"), mirrorSol, mirrorMat);
+    mirrorVol.setVisAttributes(desc.visAttributes(Form("arc_mirror_vis%d", ncell.RID)));
+    PlacedVolume mirrorPV = cellV.placeVolume(mirrorVol);
+
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  COOLING PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    auto coolingTrCell = RotationZ(alpha - 90 * deg) * RotationX(angle_of_sensor) *
+                         Translation3D(0, center_of_sensor_x, sensor_z_pos - cooling_z_offset);
+
+    Solid coolingSol = IntersectionSolid(cellS, coolingSol_box, coolingTrCell);
+    std::string coolingName = create_volume_name_ff("cooling");
+    /// TODO: change material
+    Volume coolingVol(coolingName, coolingSol, mirrorMat);
+    coolingVol.setVisAttributes(desc.visAttributes("arc_cooling_vis"));
+    cellV.placeVolume(coolingVol);
+
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  AEROGEL PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    auto aerogelTrCell = RotationZYX(0, 0, 0) * Translation3D(0, 0, sensor_z_origin_Martin + aerogel_z_offset);
+
+    Solid aerogelSol = IntersectionSolid(cellS, aerogelSol_tube, aerogelTrCell);
+    std::string aerogelName = create_volume_name_ff("aerogel");
+    Volume aerogelVol(aerogelName, aerogelSol, aerogelMat);
+    aerogelVol.setVisAttributes(aerogelVis);
+    cellV.placeVolume(aerogelVol);
+
+    auto sensorTr =
+        RotationZ(alpha - 90 * deg) * RotationX(angle_of_sensor) * Translation3D(0, center_of_sensor_x, sensor_z_pos);
+
+    PlacedVolume sensorPV = cellV.placeVolume(sensorVol, sensorTr);
+
+    /// Reflected cell, also common to all sectors
+    Volume cellV_reflected;
+    Volume mirrorVol_reflected;
+    PlacedVolume mirror_ref_PV;
+    PlacedVolume sensor_ref_PV;
+    if (ncell.isReflected) {
+      cellV_reflected = Volume(create_volume_name_ff("cell_ref"), cellS, gasvolMat);
+      cellV_reflected.setVisAttributes(gasvolVis);
+      Transform3D mirrorTr_reflected(RotationZYX(0, 0, 0), Translation3D(-dx, dy, center_of_sphere_z));
+
+      /// Define the actual mirror as intersection of the mother volume and the hollow sphere just defined
+      Solid mirrorSol_reflected = IntersectionSolid(cellS, mirrorShapeFull, mirrorTr_reflected);
+      mirrorVol_reflected = Volume(create_volume_name_ff("mirror") + "_ref1", mirrorSol_reflected, mirrorMat);
+      mirrorVol_reflected.setVisAttributes(desc.visAttributes(Form("arc_mirror_vis%d", ncell.RID)));
+      mirror_ref_PV = cellV_reflected.placeVolume(mirrorVol_reflected);
+
+      auto sensorTr_reflected = RotationZ(-alpha + 90 * deg) * RotationX(angle_of_sensor) *
+                                Translation3D(0, center_of_sensor_x, sensor_z_pos);
+      sensor_ref_PV = cellV_reflected.placeVolume(sensorVol, sensorTr_reflected);
+
+      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  COOLING PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  AEROGEL PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+      // by symmetry, aerogel volume works for reflected cells as well
+      cellV_reflected.placeVolume(aerogelVol);
+      // but cooling plate must be rotated...
+      auto coolingTrCell_reflected = RotationZ(-alpha + 90 * deg) * RotationX(angle_of_sensor) *
+                                     Translation3D(0, center_of_sensor_x, sensor_z_pos - cooling_z_offset);
+      Solid coolingSol_reflected = IntersectionSolid(cellS, coolingSol_box, coolingTrCell_reflected);
+      std::string coolingName_reflected = create_volume_name_ff("cooling");
+      /// TODO: change material
+      Volume coolingVol_reflected(coolingName_reflected, coolingSol_reflected, mirrorMat);
+      coolingVol_reflected.setVisAttributes(desc.visAttributes("arc_cooling_vis"));
+      cellV_reflected.placeVolume(coolingVol_reflected);
+    }
+
     /// repeat the sector 6 times
     for (int phin = 0; phin < phinmax; phin++, cellCounter++) {
 
@@ -341,11 +484,7 @@ static Ref_t create_ARC_endcaps(Detector& desc, xml::Handle_t handle, SensitiveD
         return fullName;
       };
 
-      /// cell volume, hex prism
-      /// the elements must be placed inside
       std::string cellName = create_part_name_ff("cell");
-      Volume cellV(cellName, cellS, gasvolMat);
-      cellV.setVisAttributes(gasvolVis);
       /// Detector element that will contain cellVol later
       /// there are 3 elements with ID:
       /// the cell, ID= 6 * cellCounter
@@ -353,105 +492,16 @@ static Ref_t create_ARC_endcaps(Detector& desc, xml::Handle_t handle, SensitiveD
       /// and its sensor, ID = 6 * cellCounter +2
       DetElement cellDE(det, cellName + "DE", 6 * cellCounter + 0);
 
-      // // initialize parameters for creating the mirror
-      double center_of_sphere_x(-999.);
-      double center_of_sphere_z(-999.);
-      double radius_of_sphere(-999.);
-
-      double center_of_sensor_x(-999.);
-      double angle_of_sensor(-999.);
-      // double zoffset_of_sensor(0);
-
-      // retrieve cell parameters
-      // if parameter not present, exception is thrown and not catched
-      {
-        // convert Roger nomenclature (one cell number) to Martin nomenclature (row and col numbers)
-        std::string name_col_s = std::to_string(ncell.col);
-        std::string name_row_s = std::to_string(ncell.row);
-        std::string MartinCellName = "EndCapRadiator_c" + name_col_s + "_r" + name_row_s;
-
-        radius_of_sphere = desc.constantAsDouble(MartinCellName + "_Curvature");
-
-        center_of_sphere_x = desc.constantAsDouble(MartinCellName + "_XPosition");
-
-        double zposition = desc.constantAsDouble(MartinCellName + "_ZPosition");
-
-        center_of_sphere_z = mirror_z_origin_Martin + zposition;
-
-        center_of_sensor_x = desc.constantAsDouble(MartinCellName + "_DetPosition");
-
-        angle_of_sensor = desc.constantAsDouble(MartinCellName + "_DetTilt");
-
-        if (radius_of_sphere <= mirrorThickness)
-          throw std::runtime_error(
-              Form("Ilegal parameters cell %d: %g <= %g", ncell.RID, radius_of_sphere, mirrorThickness));
-      }
-
-      // formula used by Martin in his stand-alone program
-      double sensor_z_pos = sensor_z_origin_Martin;
-      {
-        const double AbsAngle = TMath::Abs(angle_of_sensor);
-        const double DetectorSizeXOver2 = sensor_sidex * 0.5;
-        if (AbsAngle > TMath::ASin(sensor_z_offset_Martin / DetectorSizeXOver2)) {
-          sensor_z_pos += TMath::Sin(AbsAngle) * DetectorSizeXOver2;
-          sensor_z_pos -= sensor_z_offset_Martin;
-        }
-        aerogel_z_offset = TMath::Sin(AbsAngle) * sensor_sidex + aerogel_thickness + sensor_thickness;
-      }
-
-      // create the semi-sphere that will result in the mirror
-      Sphere mirrorShapeFull(radius_of_sphere - mirrorThickness, radius_of_sphere, 0., 3.14 / 3.5);
-      /// alpha: angle of position vector of first sector n-cell with respect to x-axis
-      double alpha = atan(ncell.y / ncell.x) * rad;
-      if (0 > alpha)
-        alpha += 180 * deg;
-      double dx = center_of_sphere_x * cos(alpha);
-      double dy = center_of_sphere_x * sin(alpha);
-
-      /// 3D transformation of mirrorVolFull in order to place it inside the gas volume
-      Transform3D mirrorTr(RotationZYX(0, 0, 0), Translation3D(dx, dy, center_of_sphere_z));
-
-      /// Define the actual mirror as intersection of the hex cell volume and the hollow sphere just defined
-      Solid mirrorSol = IntersectionSolid(cellS, mirrorShapeFull, mirrorTr);
       std::string mirrorVolName = create_part_name_ff("mirror");
-      Volume mirrorVol(mirrorVolName, mirrorSol, mirrorMat);
-      mirrorVol.setVisAttributes(desc.visAttributes(Form("arc_mirror_vis%d", ncell.RID)));
-      PlacedVolume mirrorPV = cellV.placeVolume(mirrorVol);
-
       DetElement mirrorDE(cellDE, mirrorVolName + "DE", 6 * cellCounter + 1);
       mirrorDE.setPlacement(mirrorPV);
-      SkinSurface mirrorSkin(desc, mirrorDE, Form("mirror_optical_surface%d", cellCounter), mirrorSurf,
-                             mirrorVol); // FIXME: 3rd arg needs `imod`?
-      mirrorSkin.isValid();
+      // the mirror volume is common to all sectors, so it needs only one skin surface
+      if (0 == phin) {
+        SkinSurface mirrorSkin(desc, mirrorDE, Form("mirror_optical_surface%d", cellCounter), mirrorSurf,
+                               mirrorVol); // FIXME: 3rd arg needs `imod`?
+        mirrorSkin.isValid();
+      }
 
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  COOLING PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      auto coolingTrCell = RotationZ(alpha - 90 * deg) * RotationX(angle_of_sensor) *
-                           Translation3D(0, center_of_sensor_x, sensor_z_pos - cooling_z_offset);
-
-      Solid coolingSol = IntersectionSolid(cellS, coolingSol_box, coolingTrCell);
-      std::string coolingName = create_part_name_ff("cooling");
-      /// TODO: change material
-      Volume coolingVol(coolingName, coolingSol, mirrorMat);
-      coolingVol.setVisAttributes(desc.visAttributes("arc_cooling_vis"));
-      cellV.placeVolume(coolingVol);
-
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  AEROGEL PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      auto aerogelTrCell = RotationZYX(0, 0, 0) * Translation3D(0, 0, sensor_z_origin_Martin + aerogel_z_offset);
-
-      Solid aerogelSol = IntersectionSolid(cellS, aerogelSol_tube, aerogelTrCell);
-      std::string aerogelName = create_part_name_ff("aerogel");
-      Volume aerogelVol(aerogelName, aerogelSol, aerogelMat);
-      aerogelVol.setVisAttributes(aerogelVis);
-      cellV.placeVolume(aerogelVol);
-
-      auto sensorTr =
-          RotationZ(alpha - 90 * deg) * RotationX(angle_of_sensor) * Translation3D(0, center_of_sensor_x, sensor_z_pos);
-
-      PlacedVolume sensorPV = cellV.placeVolume(sensorVol, sensorTr);
 //       sensorPV.addPhysVolID("cellnumber", 6 * cellCounter+2);
 #ifdef DUMP_SENSOR_POSITIONS
       ofile_sensor_pos << 6 * cellCounter + 2 << '\t' << ncell.RID << '\t' << ncell.isReflected << '\t' << ncell.x
@@ -470,26 +520,16 @@ static Ref_t create_ARC_endcaps(Detector& desc, xml::Handle_t handle, SensitiveD
 
       if (ncell.isReflected) {
         std::string cellRefName = create_part_name_ff("cell_ref");
-        Volume cellV_reflected(cellRefName, cellS, gasvolMat);
-        cellV_reflected.setVisAttributes(gasvolVis);
         DetElement cell_reflected_DE(det, cellRefName + "DE", 6 * cellCounter + 3);
-        Transform3D mirrorTr_reflected(RotationZYX(0, 0, 0), Translation3D(-dx, dy, center_of_sphere_z));
-
-        /// Define the actual mirror as intersection of the mother volume and the hollow sphere just defined
-        Solid mirrorSol_reflected = IntersectionSolid(cellS, mirrorShapeFull, mirrorTr_reflected);
-        Volume mirrorVol_reflected(mirrorVolName + "_ref1", mirrorSol_reflected, mirrorMat);
-        mirrorVol_reflected.setVisAttributes(desc.visAttributes(Form("arc_mirror_vis%d", ncell.RID)));
-        PlacedVolume mirror_ref_PV = cellV_reflected.placeVolume(mirrorVol_reflected);
 
         DetElement mirror_ref_DE(cell_reflected_DE, mirrorVolName + "_ref1" + "DE", 6 * cellCounter + 4);
         mirror_ref_DE.setPlacement(mirror_ref_PV);
-        SkinSurface mirror_ref_Skin(desc, mirror_ref_DE, Form("mirror_ref_optical_surface%d", cellCounter), mirrorSurf,
-                                    mirrorVol_reflected); // FIXME: 3rd arg needs `imod`?
-        mirror_ref_Skin.isValid();
+        if (0 == phin) {
+          SkinSurface mirror_ref_Skin(desc, mirror_ref_DE, Form("mirror_ref_optical_surface%d", cellCounter),
+                                      mirrorSurf, mirrorVol_reflected); // FIXME: 3rd arg needs `imod`?
+          mirror_ref_Skin.isValid();
+        }
 
-        auto sensorTr_reflected = RotationZ(-alpha + 90 * deg) * RotationX(angle_of_sensor) *
-                                  Translation3D(0, center_of_sensor_x, sensor_z_pos);
-        PlacedVolume sensor_ref_PV = cellV_reflected.placeVolume(sensorVol, sensorTr_reflected);
         //         sensor_ref_PV.addPhysVolID("cellnumber", 6 * cellCounter+5);
         DetElement sensor_ref_DE(cell_reflected_DE, create_part_name_ff("sensor") + "_ref_DE", 6 * cellCounter + 5);
         sensor_ref_DE.setPlacement(sensor_ref_PV);
@@ -498,22 +538,6 @@ static Ref_t create_ARC_endcaps(Detector& desc, xml::Handle_t handle, SensitiveD
         ofile_sensor_pos << 6 * cellCounter + 5 << '\t' << ncell.RID << '\t' << ncell.isReflected << '\t' << ncell.x
                          << '\t' << ncell.y << '\t' << phin << '\n';
 #endif
-
-        // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-        // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  COOLING PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-        // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  AEROGEL PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-        // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-        // by symmetry, aerogel volume works for reflected cells as well
-        cellV_reflected.placeVolume(aerogelVol);
-        // but cooling plate must be rotated...
-        auto coolingTrCell_reflected = RotationZ(-alpha + 90 * deg) * RotationX(angle_of_sensor) *
-                                       Translation3D(0, center_of_sensor_x, sensor_z_pos - cooling_z_offset);
-        Solid coolingSol_reflected = IntersectionSolid(cellS, coolingSol_box, coolingTrCell_reflected);
-        std::string coolingName_reflected = create_part_name_ff("cooling");
-        /// TODO: change material
-        Volume coolingVol_reflected(coolingName_reflected, coolingSol_reflected, mirrorMat);
-        coolingVol_reflected.setVisAttributes(desc.visAttributes("arc_cooling_vis"));
-        cellV_reflected.placeVolume(coolingVol_reflected);
 
         PlacedVolume cell_ref_PV = endcap_cells_gas_envelope.placeVolume(
             cellV_reflected, RotationZ(phistep * phin) * Translation3D(-ncell.x, ncell.y, 0));
@@ -851,6 +875,12 @@ static Ref_t create_ARC_barrel(Detector& desc, xml::Handle_t handle, SensitiveDe
   // ncell_vector = {16};
   // phinmax = 1;
 
+  // Build sensor, common to all cells
+  Box sensorSol(sensor_sidex / 2, sensor_sidey / 2, sensor_thickness / 2);
+  Volume sensorVol(detName + "_sensor", sensorSol, sensorMat);
+  sensorVol.setVisAttributes(sensorVis);
+  sensorVol.setSensitiveDetector(sens);
+
   // // // ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> // // //
   // // // loop to build each cell, repeated 27 times around phi    // // //
   // // // ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> ~> // // //
@@ -863,19 +893,145 @@ static Ref_t create_ARC_barrel(Detector& desc, xml::Handle_t handle, SensitiveDe
       ncell *= -1;
       reflect_parameters = true;
     }
+    // WARNING for developping purposes
+    // The following line skips even number cells
+    // if (!(ncell % 2))
+    //   continue;
+
+    // The following line skips odd number cells
+    // if ((ncell % 2))
+    // continue;
+    // there is no cell number 0, and cell number 1 do not need to be reflected
+    if (0 == ncell || -1 == ncell)
+      continue;
+
+    /// The copies of a cell around phi are identical: build the cell once, and place it for each phi
+
+    auto create_volume_name_ff = [ncell, detName, reflect_parameters](std::string partName) {
+      return detName + "_" + partName + std::to_string(ncell) + "_ref" + std::to_string(reflect_parameters);
+    };
+
+    /// Volume that contains gas and other stuff
+    Volume cellVol(create_volume_name_ff("cell"), cell_shape, gasvolMat);
+    cellVol.setVisAttributes(gasvolVis);
+
+    // initialize parameters for creating the mirror
+    double center_of_sphere_x(-999.);
+    double center_of_sphere_z(-999.);
+    double radius_of_sphere(-999.);
+
+    double center_of_sensor_x(-999.);
+    double angle_of_sensor(-999.);
+
+    // convert Roger nomenclature (one cell number) to Martin nomenclature (row and col numbers)
+    int name_col = ncell / 2;
+    int name_row = ncell % 2 ? 1 : 2;
+    // retrieve cell parameters
+    // if parameter not present, exception is thrown and not catched
+    {
+      std::string name_col_s = std::to_string(name_col);
+      std::string name_row_s = std::to_string(name_row);
+      std::string MartinCellName = "Radiator_c" + name_col_s + "_r" + name_row_s;
+
+      radius_of_sphere = desc.constantAsDouble(MartinCellName + "_Curvature");
+
+      center_of_sphere_x = desc.constantAsDouble(MartinCellName + "_XPosition");
+
+      double zposition = desc.constantAsDouble(MartinCellName + "_ZPosition");
+
+      center_of_sensor_x = desc.constantAsDouble(MartinCellName + "_DetPosition");
+
+      angle_of_sensor = desc.constantAsDouble(MartinCellName + "_DetTilt");
+
+      center_of_sphere_z = mirror_z_origin_Martin + zposition;
+
+      // check if parameters are ok
+      if (radius_of_sphere <= mirrorThickness)
+        throw std::runtime_error("Ilegal parameters: radius_of_sphere <= mirrorThickness");
+    }
+
+    // reflect parameters for cells with z<0,
+    // ie, ncell < 0
+    if (reflect_parameters) {
+      center_of_sphere_x *= -1.0;
+      center_of_sensor_x *= -1.0;
+      angle_of_sensor *= -1.0;
+    }
+
+    // create the semi-sphere that will result in the mirror
+    Sphere mirrorShapeFull(radius_of_sphere - mirrorThickness, radius_of_sphere, 0., 3.14 / 3.5);
+    /// 3D transformation of mirrorVolFull in order to place it inside the gas volume
+    Transform3D mirrorTr(RotationZYX(0, 0, 0),
+                         Translation3D(center_of_sphere_x, 0, center_of_sphere_z - mirror_z_safe_shrink));
+
+    // TODO: cell 18 corresponds to half a pyramid, currently is full pyramid
+    Solid mirrorSol = IntersectionSolid(cell_shape, mirrorShapeFull, mirrorTr);
+
+    Volume mirrorVol(create_volume_name_ff("mirror"), mirrorSol, mirrorMat);
+    mirrorVol.setVisAttributes(desc.visAttributes(Form("arc_mirror_vis%d", ncell)));
+    PlacedVolume mirrorPV = cellVol.placeVolume(mirrorVol);
+
+    // Place detector in cell
+    // formula used by Martin in his stand-alone program
+    double sensor_z_pos = sensor_z_origin_Martin;
+    double aerogel_z_offset = 0;
+    {
+      const double AbsAngle = TMath::Abs(angle_of_sensor);
+      const double DetectorSizeXOver2 = sensor_sidex * 0.5;
+      if (AbsAngle > TMath::ASin(sensor_z_offset_Martin / DetectorSizeXOver2)) {
+        sensor_z_pos += TMath::Sin(AbsAngle) * DetectorSizeXOver2;
+        sensor_z_pos -= sensor_z_offset_Martin;
+      }
+      aerogel_z_offset = TMath::Sin(AbsAngle) * sensor_sidex + aerogel_radial_thickness + sensor_thickness;
+    }
+
+    Transform3D sensorTr(RotationZYX(0, 90 * deg - angle_of_sensor, 0),
+                         Translation3D(-sensor_z_pos, 0, center_of_sensor_x));
+    PlacedVolume sensorPV = cellVol.placeVolume(sensorVol, RotationZYX(0, 90. * deg, 0. * deg) * sensorTr);
+
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  COOLING PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    {
+      double cooling_z_offset = sensor_thickness + cooling_radial_thickness / 2;
+      Box coolingSol_box(sensor_sidex / 2, sensor_sidey / 2, cooling_radial_thickness / 2.0);
+      Transform3D coolingTr(RotationZYX(0, 90 * deg - angle_of_sensor, 0),
+                            Translation3D(-sensor_z_pos + cooling_z_offset, 0, center_of_sensor_x));
+      auto coolingTrCell = RotationZYX(0, 90. * deg, 0. * deg) * coolingTr;
+      Solid coolingSol = IntersectionSolid(cell_shape, coolingSol_box, coolingTrCell);
+      std::string coolingName = create_volume_name_ff("cooling");
+      /// TODO: change material
+      Volume coolingVol(coolingName, coolingSol, mirrorMat);
+      coolingVol.setVisAttributes(desc.visAttributes("arc_cooling_vis"));
+      cellVol.placeVolume(coolingVol);
+    }
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  AEROGEL PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+    // Build aerogel plate
+    // double aerogel_z_offset =   -0.5*sensor_thickness - aerogel_radial_thickness;
+    Tube aerogelSol_tube(0, 1.5 * hexagon_side_length, aerogel_radial_thickness / 2.);
+    Transform3D aerogelTr(RotationZYX(0, 90 * deg, 0), Translation3D(-sensor_z_pos - aerogel_z_offset, 0, 0));
+    auto aerogelTrCell = RotationZYX(0, 90. * deg, 0. * deg) * aerogelTr;
+    Solid aerogelSol = IntersectionSolid(cell_shape, aerogelSol_tube, aerogelTrCell);
+    std::string aerogelName = create_volume_name_ff("aerogel");
+    /// TODO: change material
+    Volume aerogelVol(aerogelName, aerogelSol, aerogelMat);
+    aerogelVol.setVisAttributes(aerogelVis);
+    cellVol.placeVolume(aerogelVol);
+    // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
+
+    // position of mirror in cylinder coordinate system
+    double mirror_abs_pos_z = name_col * zstep - 0.5 * zstep * (2 == name_row);
+    if (reflect_parameters)
+      mirror_abs_pos_z *= -1.0;
+
+    // row 2 is shifted half step size
+    double phi_offset = 0 + 0.5 * phistep * (2 == name_row);
+
     for (int phin = 0; phin < phinmax; ++phin) {
-
-      // WARNING for developping purposes
-      // The following line skips even number cells
-      // if (!(ncell % 2))
-      //   continue;
-
-      // The following line skips odd number cells
-      // if ((ncell % 2))
-      // continue;
-      // there is no cell number 0, and cell number 1 do not need to be reflected
-      if (0 == ncell || -1 == ncell)
-        continue;
 
       auto create_part_name_ff = [ncell, detName, phin, reflect_parameters](std::string partName) {
         std::string fullName = detName + "_" + partName;
@@ -888,9 +1044,6 @@ static Ref_t create_ARC_barrel(Detector& desc, xml::Handle_t handle, SensitiveDe
 
       std::string cellName = create_part_name_ff("cell");
 
-      /// Volume that contains gas and other stuff
-      Volume cellVol(cellName, cell_shape, gasvolMat);
-      cellVol.setVisAttributes(gasvolVis);
       /// Detector element that will contain cellVol later
       /// there are 3 elements with ID:
       /// the cell, ID= 3 * cellCounter
@@ -898,144 +1051,25 @@ static Ref_t create_ARC_barrel(Detector& desc, xml::Handle_t handle, SensitiveDe
       /// and its sensor, ID = 3 * cellCounter +2
       DetElement cellDE(det, cellName + "DE", 3 * cellCounter);
 
-      // initialize parameters for creating the mirror
-      double center_of_sphere_x(-999.);
-      double center_of_sphere_z(-999.);
-      double radius_of_sphere(-999.);
-
-      double center_of_sensor_x(-999.);
-      double angle_of_sensor(-999.);
-
-      // convert Roger nomenclature (one cell number) to Martin nomenclature (row and col numbers)
-      int name_col = ncell / 2;
-      int name_row = ncell % 2 ? 1 : 2;
-      // retrieve cell parameters
-      // if parameter not present, exception is thrown and not catched
-      {
-        std::string name_col_s = std::to_string(name_col);
-        std::string name_row_s = std::to_string(name_row);
-        std::string MartinCellName = "Radiator_c" + name_col_s + "_r" + name_row_s;
-
-        radius_of_sphere = desc.constantAsDouble(MartinCellName + "_Curvature");
-
-        center_of_sphere_x = desc.constantAsDouble(MartinCellName + "_XPosition");
-
-        double zposition = desc.constantAsDouble(MartinCellName + "_ZPosition");
-
-        center_of_sensor_x = desc.constantAsDouble(MartinCellName + "_DetPosition");
-
-        angle_of_sensor = desc.constantAsDouble(MartinCellName + "_DetTilt");
-
-        center_of_sphere_z = mirror_z_origin_Martin + zposition;
-
-        // check if parameters are ok
-        if (radius_of_sphere <= mirrorThickness)
-          throw std::runtime_error("Ilegal parameters: radius_of_sphere <= mirrorThickness");
-      }
-
-      // reflect parameters for cells with z<0,
-      // ie, ncell < 0
-      if (reflect_parameters) {
-        center_of_sphere_x *= -1.0;
-        center_of_sensor_x *= -1.0;
-        angle_of_sensor *= -1.0;
-      }
-
-      // create the semi-sphere that will result in the mirror
-      Sphere mirrorShapeFull(radius_of_sphere - mirrorThickness, radius_of_sphere, 0., 3.14 / 3.5);
-      /// 3D transformation of mirrorVolFull in order to place it inside the gas volume
-      Transform3D mirrorTr(RotationZYX(0, 0, 0),
-                           Translation3D(center_of_sphere_x, 0, center_of_sphere_z - mirror_z_safe_shrink));
-
-      // TODO: cell 18 corresponds to half a pyramid, currently is full pyramid
-      Solid mirrorSol = IntersectionSolid(cell_shape, mirrorShapeFull, mirrorTr);
-
       std::string mirrorName = create_part_name_ff(
           "mirror"); // detName + "_mirror" + std::to_string(ncell) + "z" + std::to_string(reflect_parameters)
-
-      Volume mirrorVol(mirrorName, mirrorSol, mirrorMat);
-      mirrorVol.setVisAttributes(desc.visAttributes(Form("arc_mirror_vis%d", ncell)));
-      PlacedVolume mirrorPV = cellVol.placeVolume(mirrorVol);
-
       DetElement mirrorDE(cellDE, mirrorName + "DE", 3 * cellCounter + 1);
       mirrorDE.setPlacement(mirrorPV);
-      SkinSurface mirrorSkin(desc, mirrorDE, Form("mirror_optical_surface%d", cellCounter), mirrorSurf,
-                             mirrorVol); // FIXME: 3rd arg needs `imod`?
-      mirrorSkin.isValid();
-
-      // Place detector in cell
-      // Build sensor shape
-      Box sensorSol(sensor_sidex / 2, sensor_sidey / 2, sensor_thickness / 2);
-      std::string sensorName = create_part_name_ff("sensor");
-      Volume sensorVol(sensorName, sensorSol, sensorMat);
-      sensorVol.setVisAttributes(sensorVis);
-      sensorVol.setSensitiveDetector(sens);
-
-      // formula used by Martin in his stand-alone program
-      double sensor_z_pos = sensor_z_origin_Martin;
-      double aerogel_z_offset = 0;
-      {
-        const double AbsAngle = TMath::Abs(angle_of_sensor);
-        const double DetectorSizeXOver2 = sensor_sidex * 0.5;
-        if (AbsAngle > TMath::ASin(sensor_z_offset_Martin / DetectorSizeXOver2)) {
-          sensor_z_pos += TMath::Sin(AbsAngle) * DetectorSizeXOver2;
-          sensor_z_pos -= sensor_z_offset_Martin;
-        }
-        aerogel_z_offset = TMath::Sin(AbsAngle) * sensor_sidex + aerogel_radial_thickness + sensor_thickness;
+      // the mirror volume is common to all phi, so it needs only one skin surface
+      if (0 == phin) {
+        SkinSurface mirrorSkin(desc, mirrorDE, Form("mirror_optical_surface%d", cellCounter), mirrorSurf,
+                               mirrorVol); // FIXME: 3rd arg needs `imod`?
+        mirrorSkin.isValid();
       }
 
-      Transform3D sensorTr(RotationZYX(0, 90 * deg - angle_of_sensor, 0),
-                           Translation3D(-sensor_z_pos, 0, center_of_sensor_x));
-      PlacedVolume sensorPV = cellVol.placeVolume(sensorVol, RotationZYX(0, 90. * deg, 0. * deg) * sensorTr);
-      sensorPV.addPhysVolID("cellnumber", 3 * cellCounter + 2);
-      DetElement sensorDE(cellDE, sensorName + "DE", 3 * cellCounter + 2);
+      DetElement sensorDE(cellDE, create_part_name_ff("sensor") + "DE", 3 * cellCounter + 2);
       sensorDE.setType("tracker");
       sensorDE.setPlacement(sensorPV);
 
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  COOLING PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      {
-        double cooling_z_offset = sensor_thickness + cooling_radial_thickness / 2;
-        Box coolingSol_box(sensor_sidex / 2, sensor_sidey / 2, cooling_radial_thickness / 2.0);
-        Transform3D coolingTr(RotationZYX(0, 90 * deg - angle_of_sensor, 0),
-                              Translation3D(-sensor_z_pos + cooling_z_offset, 0, center_of_sensor_x));
-        auto coolingTrCell = RotationZYX(0, 90. * deg, 0. * deg) * coolingTr;
-        Solid coolingSol = IntersectionSolid(cell_shape, coolingSol_box, coolingTrCell);
-        std::string coolingName = create_part_name_ff("cooling");
-        /// TODO: change material
-        Volume coolingVol(coolingName, coolingSol, mirrorMat);
-        coolingVol.setVisAttributes(desc.visAttributes("arc_cooling_vis"));
-        cellVol.placeVolume(coolingVol);
-      }
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~  AEROGEL PLATE  ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-      // Build aerogel plate
-      // double aerogel_z_offset =   -0.5*sensor_thickness - aerogel_radial_thickness;
-      Tube aerogelSol_tube(0, 1.5 * hexagon_side_length, aerogel_radial_thickness / 2.);
-      Transform3D aerogelTr(RotationZYX(0, 90 * deg, 0), Translation3D(-sensor_z_pos - aerogel_z_offset, 0, 0));
-      auto aerogelTrCell = RotationZYX(0, 90. * deg, 0. * deg) * aerogelTr;
-      Solid aerogelSol = IntersectionSolid(cell_shape, aerogelSol_tube, aerogelTrCell);
-      std::string aerogelName = create_part_name_ff("aerogel");
-      /// TODO: change material
-      Volume aerogelVol(aerogelName, aerogelSol, aerogelMat);
-      aerogelVol.setVisAttributes(aerogelVis);
-      cellVol.placeVolume(aerogelVol);
-      // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ //
-
-      // position of mirror in cylinder coordinate system
-      double mirror_abs_pos_z = name_col * zstep - 0.5 * zstep * (2 == name_row);
-      if (reflect_parameters)
-        mirror_abs_pos_z *= -1.0;
-
-      // row 2 is shifted half step size
-      double phi_offset = 0 + 0.5 * phistep * (2 == name_row);
-
       auto cellTr = RotationZ(phistep * phin + phi_offset) * Translation3D(0, 0, mirror_abs_pos_z) * pyramidTr;
       PlacedVolume cellPV = barrel_cells_gas_envelope.placeVolume(cellVol, cellTr);
+      // the sensor volume is shared, so its ID is set on the placement of the cell that contains it
+      cellPV.addPhysVolID("cellnumber", 3 * cellCounter + 2);
       cellDE.setPlacement(cellPV);
 
       // increase counter
