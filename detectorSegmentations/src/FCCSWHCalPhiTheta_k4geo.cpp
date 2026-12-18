@@ -65,6 +65,8 @@ namespace DDSegmentation {
     return Vector3D(pos.x(), pos.y(), zpos);
   }
 
+  void FCCSWHCalPhiTheta_k4geo::prepareGeometryRelease(const VolumeID& /* volumeID */) const { getLayerInfo(0); }
+
   auto FCCSWHCalPhiTheta_k4geo::getLayerInfo(const unsigned layer) const -> const LayerInfo& {
     // If the LayerInfo vector hasn't been made yet, calculate it now.
     const std::vector<LayerInfo>* liv = m_layerInfo.load();

@@ -108,6 +108,9 @@ namespace DDSegmentation {
     /// be assigned to the same cell.
     virtual bool cellsSpanVolumes() const override { return true; }
 
+    /// Build the layer table before the ROOT geometry is released
+    virtual void prepareGeometryRelease(const VolumeID& volumeID) const override;
+
     /** Returns a std::vector<double> of the cellDimensions of the given cell ID
      *  in natural order of dimensions (nModules, dTheta)
      *  @param[in] cellID
@@ -146,6 +149,7 @@ namespace DDSegmentation {
       double zloc;
     };
     std::vector<LayerInfo> initLayerInfo(const CellID& cID) const;
+    const std::vector<LayerInfo>& getLayerInfo(const CellID& cID) const;
 
     // The vector of tabulated values, indexed by layer number.
     // We can't build this in the constructor --- the volumes won't have

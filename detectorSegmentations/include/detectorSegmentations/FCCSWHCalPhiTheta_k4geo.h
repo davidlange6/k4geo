@@ -228,6 +228,9 @@ namespace DDSegmentation {
     /// be assigned to the same cell.
     virtual bool cellsSpanVolumes() const override { return true; }
 
+    /// Build the layer table before the ROOT geometry is released
+    virtual void prepareGeometryRelease(const VolumeID& volumeID) const override;
+
   private:
     /// determine the azimuthal angle phi based on the current cell ID
     double phi() const;

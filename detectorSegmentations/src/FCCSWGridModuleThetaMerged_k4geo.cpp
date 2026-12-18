@@ -128,15 +128,7 @@ namespace DDSegmentation {
     return out;
   }
 
-  /// determine the local position based on the cell ID
-  Vector3D FCCSWGridModuleThetaMerged_k4geo::position(const CellID& cID) const {
-
-    // Get the vector of layer info.  If it hasn't been made yet,
-    // calculate it now.
-    // skip cells in the cryostat (if the cryostat is active, there are cells in there,
-    // but it has no longitudinal layers)
-    if (decoder()->get(cID, m_cryoIndex) != 0)
-      return Vector3D(0, 0, 0);
+  auto FCCSWGridModuleThetaMerged_k4geo::getLayerInfo(const CellID& cID) const -> const std::vector<LayerInfo>& {
     const std::vector<LayerInfo>* liv = m_layerInfo.load();
     if (!liv) {
       auto liv_new = new std::vector<LayerInfo>(initLayerInfo(cID));
@@ -146,6 +138,25 @@ namespace DDSegmentation {
         delete liv_new;
       }
     }
+    return *liv;
+  }
+
+  void FCCSWGridModuleThetaMerged_k4geo::prepareGeometryRelease(const VolumeID& volumeID) const {
+    VolumeID vID = volumeID;
+    decoder()->set(vID, m_cryoIndex, 0);
+    getLayerInfo(vID);
+  }
+
+  /// determine the local position based on the cell ID
+  Vector3D FCCSWGridModuleThetaMerged_k4geo::position(const CellID& cID) const {
+
+    // Get the vector of layer info.  If it hasn't been made yet,
+    // calculate it now.
+    // skip cells in the cryostat (if the cryostat is active, there are cells in there,
+    // but it has no longitudinal layers)
+    if (decoder()->get(cID, m_cryoIndex) != 0)
+      return Vector3D(0, 0, 0);
+    const std::vector<LayerInfo>* liv = &getLayerInfo(cID);
 
     VolumeID vID = cID;
     decoder()->set(vID, m_thetaIndex, 0);
